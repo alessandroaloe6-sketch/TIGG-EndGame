@@ -390,29 +390,74 @@ async function startGame() {
     G.boardConfig = generateBoardConfig();
     const initRolls = {};
     G.players.forEach(p => { initRolls[p.id] = Math.floor(Math.random()*6)+1; });
+    // Risolve l'ordine COMPLETO dei giocatori gestendo i pareggi a ogni livello.
+    // Non solo il primo posto: se ale=bot1=bot2=4 e bot3=5, i tre con 4
+    // ritirano tra loro per stabilire l'ordine 2°/3°/4°.
     const tieRounds = [];
-    let currentRolls = {...initRolls};
-    function findAllTied(rolls) {
-      const groups = {};
-      Object.entries(rolls).forEach(([id,val]) => { groups[val] = groups[val]||[]; groups[val].push(id); });
-      return Object.values(groups).filter(ids => ids.length > 1).flat();
+    const currentRolls = {...initRolls};
+    const orderedPlayerIds = []; // ordine finale dei giocatori (1°, 2°, 3°, 4°)
+    let remaining = G.players.map(p => p.id);
+
+    while (remaining.length > 0) {
+      // Trova il massimo tra i giocatori ancora da posizionare
+      const maxVal = Math.max(...remaining.map(id => currentRolls[id] || 0));
+      let group = remaining.filter(id => (currentRolls[id] || 0) === maxVal);
+
+      if (group.length === 1) {
+        // Nessun pareggio: questo giocatore prende il prossimo posto
+        orderedPlayerIds.push(group[0]);
+        remaining = remaining.filter(id => id !== group[0]);
+      } else {
+        // Pareggio tra i giocatori del gruppo: ritiro finché non emerge un vincitore
+        while (group.length > 1) {
+          const round = {};
+          group.forEach(id => { round[id] = Math.floor(Math.random() * 6) + 1; });
+          tieRounds.push(round);
+          group.forEach(id => { currentRolls[id] = round[id]; });
+          // Trova chi ha il massimo nel ritiro
+          const roundMax = Math.max(...group.map(id => round[id]));
+          const roundLeaders = group.filter(id => round[id] === roundMax);
+          if (roundLeaders.length === 1) {
+            // Un vincitore nel gruppo: prende il prossimo posto
+            orderedPlayerIds.push(roundLeaders[0]);
+            remaining = remaining.filter(id => id !== roundLeaders[0]);
+            // I perdenti del ritiro rimangono in remaining con i nuovi valori
+            group = []; // esci dal while interno, riparti dal while esterno
+          } else {
+            // Ancora pareggio tra i leader del ritiro: riduci il gruppo
+            group = roundLeaders;
+          }
+        }
+        // Se rimasto un solo elemento nel group (loop interno uscito per pareggio ridotto)
+        if (group.length === 1) {
+          orderedPlayerIds.push(group[0]);
+          remaining = remaining.filter(id => id !== group[0]);
+        }
+      }
     }
-    let _tiedIds = findAllTied(currentRolls);
-    while (_tiedIds.length > 0) {
-      const round = {};
-      _tiedIds.forEach(id => { round[id] = Math.floor(Math.random()*6)+1; });
-      tieRounds.push(round);
-      _tiedIds.forEach(id => { currentRolls[id] = round[id]; });
-      _tiedIds = findAllTied(currentRolls);
-    }
-    const winnerId = G.players.reduce((best,p) => (currentRolls[p.id]||0)>(currentRolls[best]||0)?p.id:best, G.players[0].id);
-    G.players = [...G.players].sort((a,b) => { if(a.id===winnerId)return -1; if(b.id===winnerId)return 1; return (currentRolls[b.id]||0)-(currentRolls[a.id]||0); });
+
+    // Il primo nell'ordine è il winner (chi inizia)
+    const winnerId = orderedPlayerIds[0];
+    // Riordina G.players seguendo l'ordine completo calcolato
+    G.players = orderedPlayerIds.map(id => G.players.find(p => p.id === id)).filter(Boolean);
     await req("POST","/games/"+G.gameId+"/moves",{playerId:G.myId,data:{type:"start",boardConfig:G.boardConfig,playerOrder:G.players.map(p=>p.id),initRolls,tieRounds,winnerId}});
     await req("PUT","/games/"+G.gameId,{status:"active"});
     G.turn=0; G.log=[]; G.over=false; G.winner=null; G.ver=0; _waitTransitioning=false;
-    await showGameScreen();
+    // FIX: mostra il game screen senza avviare ancora il polling
+    // Il polling parte DOPO l'animazione per evitare che syncGame() 
+    // sovrascriva G.turn mentre i dadi stanno ancora girando
+    await showGameScreenNoPolling();
     await showInitRollAnimation({rolls:initRolls,tieRounds,winnerId});
     G._turnStarted = Date.now();
+    // FIX 5: verifica esplicita che G.turn punti al vincitore del lancio iniziale.
+    // Dopo il sort, G.players[0] è sempre il winnerId. G.turn deve essere 0.
+    // Questo protegge da edge case in cui syncGame() avesse modificato G.turn
+    // durante l'animazione (non dovrebbe più succedere con showGameScreenNoPolling,
+    // ma è una garanzia extra).
+    const winnerIdx = G.players.findIndex(p => p.id === winnerId);
+    G.turn = winnerIdx >= 0 ? winnerIdx : 0;
+    // Solo ora il turno è assegnato correttamente → avvia polling e render
+    startPoll("game");
     render();
     checkBotTurn();
   } catch (e) { setSt("lobby","Errore: "+e.message,"err"); }
@@ -440,37 +485,115 @@ async function showInitRollAnimation(rollData) {
     grid.appendChild(div);
   });
   initCubes();
+  // Spin casuale iniziale (effetto visivo "dado che gira")
   G.players.forEach(p => { const el=document.getElementById("ird-"+p.id); if(el) setDiceVal(el,Math.ceil(Math.random()*6)); });
-  await wait(1100);
+  await wait(1200); // aspetta fine transizione CSS prima di impostare il valore reale
+
+  // FIX 3: piccola pausa per evitare sovrapposizione transizioni CSS (reflow)
+  await wait(80);
+
+  // Mostra il valore reale del dado
   const maxFirst = Math.max(...G.players.map(p=>rolls[p.id]||0));
   const hasTie = tieRounds.length > 0;
-  const rollCounts = {};
-  G.players.forEach(p => { const v=rolls[p.id]||1; rollCounts[v]=(rollCounts[v]||0)+1; });
+  // FIX 3: calcola i pareggiati solo tra chi ha il punteggio massimo (coerente con startGame)
+  const maxLeaders = G.players.filter(p=>(rolls[p.id]||0)===maxFirst);
+  const hasMaxTie = maxLeaders.length > 1;
   G.players.forEach(p => {
     const el = document.getElementById("ird-"+p.id); if(!el) return;
-    el.classList.remove("ir-winner","ir-tied"); setDiceVal(el,rolls[p.id]||1);
-    const v = rolls[p.id]||1;
-    if (rollCounts[v]>1) el.classList.add("ir-tied");
-    else if (v===maxFirst&&!hasTie) el.classList.add("ir-winner");
+    el.classList.remove("ir-winner","ir-tied");
+    setDiceVal(el, rolls[p.id]||1);
+    if (hasMaxTie && (rolls[p.id]||0)===maxFirst) {
+      el.classList.add("ir-tied"); // pareggiato al massimo → ritiro
+    } else if (!hasMaxTie && (rolls[p.id]||0)===maxFirst) {
+      el.classList.add("ir-winner"); // vincitore chiaro al primo turno
+    }
+    // chi ha un punteggio inferiore al massimo non viene evidenziato
   });
-  await wait(1100);
+  await wait(1200);
+  // Traccia i giocatori già posizionati (escono dal gioco dei dadi)
+  const placedIds = new Set();
+
   for (let ri=0; ri<tieRounds.length; ri++) {
     const round = tieRounds[ri];
-    const tiedInRound = G.players.filter(p=>round[p.id]!==undefined);
+    // Chi partecipa a questo round (ha una voce in round)
+    const tiedInRound = G.players.filter(p => round[p.id] !== undefined);
+    const tiedIds = new Set(tiedInRound.map(p => p.id));
+
     await wait(700);
-    winEl.textContent = "🤝 Pareggio! Ri-tiro per: "+tiedInRound.map(p=>p.name).join(" e ");
+
+    // Calcola chi ha vinto questo round (per il messaggio)
+    const roundMaxVal = Math.max(...tiedInRound.map(p => round[p.id] || 0));
+    const roundWinners = tiedInRound.filter(p => (round[p.id]||0) === roundMaxVal);
+    const nextRoundIds = ri < tieRounds.length-1
+      ? new Set(Object.keys(tieRounds[ri+1]))
+      : new Set();
+
+    winEl.textContent = "🤝 Pareggio! Ri-tiro per: " + tiedInRound.map(p=>p.name).join(" e ");
     await wait(300);
-    tiedInRound.forEach(p => { const el=document.getElementById("ird-"+p.id); if(el){el.classList.remove("ir-winner","ir-tied");setDiceVal(el,Math.ceil(Math.random()*6));} });
-    await wait(1100);
-    const stillTied = ri < tieRounds.length-1;
-    const roundCounts = {};
-    tiedInRound.forEach(p => { const v=round[p.id]||1; roundCounts[v]=(roundCounts[v]||0)+1; });
-    tiedInRound.forEach(p => { const el=document.getElementById("ird-"+p.id); if(!el)return; setDiceVal(el,round[p.id]||1); if(roundCounts[round[p.id]||1]>1||stillTied)el.classList.add("ir-tied"); else el.classList.add("ir-winner"); });
-    await wait(1100); winEl.textContent = "";
+
+    // Greyout: già posizionati = grigio scuro, non nel round = grigio chiaro, nel round = pieno
+    G.players.forEach(p => {
+      const playerDiv = document.getElementById("ird-"+p.id)?.closest(".ir-player");
+      if (!playerDiv) return;
+      if (placedIds.has(p.id)) {
+        playerDiv.style.opacity = "0.15"; // già ha il suo posto
+      } else if (!tiedIds.has(p.id)) {
+        playerDiv.style.opacity = "0.3"; // spettatore di questo round
+      } else {
+        playerDiv.style.opacity = "1"; // protagonista del round
+      }
+    });
+
+    // Spin casuale per chi partecipa
+    tiedInRound.forEach(p => {
+      const el = document.getElementById("ird-"+p.id);
+      if (el) { el.classList.remove("ir-winner","ir-tied"); setDiceVal(el, Math.ceil(Math.random()*6)); }
+    });
+    await wait(1200);
+    await wait(80);
+
+    // Mostra i valori reali del round
+    tiedInRound.forEach(p => {
+      const el = document.getElementById("ird-"+p.id); if (!el) return;
+      setDiceVal(el, round[p.id] || 1);
+      if ((round[p.id]||0) === roundMaxVal) {
+        if (roundWinners.length > 1) {
+          el.classList.add("ir-tied"); // ancora pareggio tra i migliori
+        } else {
+          el.classList.add("ir-winner"); // vincitore di questo round
+        }
+      }
+      // I perdenti del round (punteggio < max) vengono posizionati e greyout
+      if ((round[p.id]||0) < roundMaxVal) {
+        placedIds.add(p.id); // perde e viene posizionato in fondo
+        const playerDiv = document.getElementById("ird-"+p.id)?.closest(".ir-player");
+        if (playerDiv) playerDiv.style.opacity = "0.2";
+      }
+    });
+
+    // Il vincitore del round (se unico) viene posizionato
+    if (roundWinners.length === 1 && !nextRoundIds.has(roundWinners[0].id)) {
+      placedIds.add(roundWinners[0].id);
+    }
+
+    await wait(1200);
+    winEl.textContent = "";
   }
+
+  // Ripristina opacità per la schermata finale
+  G.players.forEach(p => {
+    const playerDiv = document.getElementById("ird-"+p.id)?.closest(".ir-player");
+    if (playerDiv) playerDiv.style.opacity = "1";
+    const el = document.getElementById("ird-"+p.id);
+    if (el) el.classList.remove("ir-winner","ir-tied");
+  });
+
+  // Evidenzia il vincitore finale
   await wait(600);
-  const winner = G.players.find(p=>p.id===winnerId)||G.players[0];
-  winEl.textContent = "🏆 "+winner.name+" inizia per primo!";
+  const winner = G.players.find(p => p.id === winnerId) || G.players[0];
+  const winnerEl = document.getElementById("ird-"+winner.id);
+  if (winnerEl) winnerEl.classList.add("ir-winner");
+  winEl.textContent = "🏆 " + winner.name + " inizia per primo!";
   await wait(2800);
   ov.classList.remove("on");
   _initRollRunning = false;
@@ -549,6 +672,8 @@ async function syncGame() {
     // Se arriva una nuova mossa mentre il bot countdown è attivo → annullalo
     // (significa che qualcuno ha già mosso, il bot non deve tirare)
     clearBotCountdown();
+    clearOpponentCountdown(); // BUG 3 FIX: reset countdown avversario
+    _clearDisconnectCountdown(); // BUG 4 FIX: reset banner disconnessione
 
     if (newState.animPlayerId&&!newState.autoSkipped&&G._disconnected.has(newState.animPlayerId)) {
       const back = G.players.find(p=>p.id===newState.animPlayerId);
@@ -563,20 +688,32 @@ async function syncGame() {
       await wait(1100);
     }
     if (newState.animPath&&newState.animPath.length>1&&newState.animPlayerId&&!isManagedLocally) {
-      if (!_animating) {
-        if (movedPlayer) {
+      // BUG 2 FIX: aspetta che eventuali animazioni precedenti finiscano prima
+      // di iniziarne una nuova. Senza questo, _animating rimane true e blocca
+      // tutte le animazioni future. Max 3s di attesa per sicurezza.
+      if (_animating) {
+        const deadline = Date.now() + 3000;
+        while (_animating && Date.now() < deadline) await wait(50);
+      }
+      if (movedPlayer) {
+        _animating = true;
+        try {
           movedPlayer.pos = newState.animPath[0];
           for (let i=1;i<newState.animPath.length;i++) {
             const fromPos=newState.animPath[i-1],targetPos=newState.animPath[i];
             const sp=i>=2&&G.boardConfig?G.boardConfig[fromPos]:null;
-            if(sp?.type==="maze") await animateTeleport(movedPlayer,targetPos);
-            else if(sp?.action==="death") await animateDeath(movedPlayer);
-            else if(sp?.type==="bridge"){flashCell(fromPos,"cell-flash-gold",320);await animateMovement(movedPlayer,targetPos,60);}
-            else if(sp?.action==="goose"){flashCell(fromPos,"cell-flash-green",420);await animateMovement(movedPlayer,targetPos,150);}
-            else await animateMovement(movedPlayer,targetPos);
+            // BUG 2 FIX: ogni step attende il completamento prima del prossimo
+            if(sp?.type==="maze") { await animateTeleport(movedPlayer,targetPos); }
+            else if(sp?.action==="death") { await animateDeath(movedPlayer); }
+            else if(sp?.type==="bridge") { flashCell(fromPos,"cell-flash-gold",320); await animateMovement(movedPlayer,targetPos,60); }
+            else if(sp?.action==="goose") { flashCell(fromPos,"cell-flash-green",420); await animateMovement(movedPlayer,targetPos,150); }
+            else { await animateMovement(movedPlayer,targetPos); }
+            // Pausa minima tra step per evitare sovrapposizioni visive
+            await wait(40);
           }
+        } finally {
+          _animating = false;
         }
-        _animating = false;
       }
     }
     applyState(newState); render();
@@ -682,11 +819,23 @@ function renderWait() {
 // ══════════════════════════════════════════════════════════
 // GAME SCREEN
 // ══════════════════════════════════════════════════════════
+// Versione usata dai joiner (poll già avviato dopo loadGameState)
 async function showGameScreen() {
   document.querySelectorAll(".screen").forEach(s=>{s.classList.remove("on");s.style.display="none";});
   document.getElementById("game-screen").style.display="flex";
   if (!G.boardConfig) G.boardConfig=generateBoardConfig();
   buildBoard(); render(); renderChat(); startPoll("game"); saveSession();
+}
+
+// Versione usata dal creatore: NON avvia il polling subito.
+// Il poll parte solo dopo showInitRollAnimation() per evitare
+// che syncGame() sovrascriva G.turn durante l'animazione dadi.
+async function showGameScreenNoPolling() {
+  document.querySelectorAll(".screen").forEach(s=>{s.classList.remove("on");s.style.display="none";});
+  document.getElementById("game-screen").style.display="flex";
+  if (!G.boardConfig) G.boardConfig=generateBoardConfig();
+  buildBoard(); render(); renderChat(); saveSession();
+  // startPoll("game") viene chiamato dal chiamante dopo l'animazione
 }
 
 function buildBoard() {
@@ -737,8 +886,14 @@ function render() {
     :myTurn
       ?'<span class="badge-turn badge-go">🎯 Tocca a TE!</span>'
       :'<span class="badge-turn badge-wait">⏳ Turno di '+esc(p.name)+"…</span>";
-  if (myTurn) startAutoRollTimer();
-  else { clearAutoRollTimer(); }
+  if (myTurn) {
+    startAutoRollTimer();
+    clearOpponentCountdown(); // BUG 3 FIX: stoppa countdown avversario se tocca a noi
+  } else {
+    clearAutoRollTimer();
+    // BUG 3 FIX: mostra countdown visivo anche quando è il turno dell'avversario
+    startOpponentCountdown(p.name, p.isBot);
+  }
 }
 
 // ══════════════════════════════════════════════════════════
@@ -760,10 +915,48 @@ function clearAutoRollTimer() {
 
 function updateARDisplay() {
   const el=document.getElementById("autoroll-countdown"); if(!el) return;
-  // Priorità: bot countdown > autoroll umano > nascosto
+  // Priorità: bot countdown > autoroll umano > opponent > nascosto
   if (_botCountdownVal>0) return; // gestito da _updateBotCountdownDisplay
   if (autoRollCount>0) { el.textContent="⏱ Auto-tiro in "+autoRollCount+"s…"; el.style.display="block"; }
-  else { el.textContent=""; el.style.display="none"; }
+  // opponent countdown gestito da _updateOpponentCountdownDisplay
+}
+
+// BUG 3 FIX: countdown visivo per il turno dell'avversario (solo display, non tira)
+let _opponentCountdownTimer = null;
+let _opponentCountdownVal = 0;
+let _opponentCountdownName = "";
+
+function startOpponentCountdown(playerName, isBot) {
+  // Non riavviare se è già per lo stesso giocatore
+  if (_opponentCountdownTimer && _opponentCountdownName === playerName) return;
+  clearOpponentCountdown();
+  _opponentCountdownName = playerName;
+  _opponentCountdownVal = 10; // stesso timeout dell'autoroll
+  _updateOpponentCountdownDisplay();
+  _opponentCountdownTimer = setInterval(() => {
+    _opponentCountdownVal--;
+    _updateOpponentCountdownDisplay();
+    if (_opponentCountdownVal <= 0) clearOpponentCountdown();
+  }, 1000);
+}
+
+function clearOpponentCountdown() {
+  if (_opponentCountdownTimer) { clearInterval(_opponentCountdownTimer); _opponentCountdownTimer = null; }
+  _opponentCountdownVal = 0;
+  _opponentCountdownName = "";
+  _updateOpponentCountdownDisplay();
+}
+
+function _updateOpponentCountdownDisplay() {
+  const el = document.getElementById("autoroll-countdown"); if (!el) return;
+  if (_botCountdownVal > 0 || autoRollCount > 0) return; // priorità a bot e autoroll
+  if (_opponentCountdownVal > 0) {
+    const icon = _opponentCountdownName.startsWith("Bot") ? "🤖" : "⏳";
+    el.textContent = icon + " " + _opponentCountdownName + " tira in " + _opponentCountdownVal + "s…";
+    el.style.display = "block";
+  } else {
+    el.textContent = ""; el.style.display = "none";
+  }
 }
 
 // ══════════════════════════════════════════════════════════
@@ -849,6 +1042,55 @@ function canManage() {
 }
 
 // ══════════════════════════════════════════════════════════
+// BUG 4 FIX: countdown visivo disconnessione — mostra banner prominente
+// ══════════════════════════════════════════════════════════
+let _disconnectCountdownTimer = null;
+let _disconnectCountdownName = "";
+
+function _showDisconnectCountdown(playerName, seconds) {
+  // Annulla eventuale countdown precedente
+  if (_disconnectCountdownTimer) { clearInterval(_disconnectCountdownTimer); _disconnectCountdownTimer = null; }
+  _disconnectCountdownName = playerName;
+  let remaining = seconds;
+
+  // Crea o aggiorna il banner di disconnessione
+  function updateBanner() {
+    const el = document.getElementById("autoroll-countdown");
+    if (el) {
+      el.textContent = "📴 " + playerName + " disconnesso — bot subentra in " + remaining + "s…";
+      el.style.display = "block";
+      el.style.color = "#ef5350"; // rosso per disconnessione
+    }
+    // Aggiorna anche il badge del turno
+    const badge = document.getElementById("turn-badge");
+    if (badge && remaining > 0) {
+      badge.innerHTML = '<span class="badge-turn badge-wait" style="color:#ef5350;border-color:#ef5350">📴 ' + playerName + ' disconnesso — bot in ' + remaining + 's</span>';
+    }
+  }
+
+  updateBanner();
+  _disconnectCountdownTimer = setInterval(() => {
+    remaining--;
+    if (remaining <= 0) {
+      clearInterval(_disconnectCountdownTimer);
+      _disconnectCountdownTimer = null;
+      // Ripristina colore countdown normale (il bot countdown prenderà il controllo)
+      const el = document.getElementById("autoroll-countdown");
+      if (el) el.style.color = "";
+    } else {
+      updateBanner();
+    }
+  }, 1000);
+}
+
+// Annulla il banner di disconnessione (chiamato quando arriva una mossa)
+function _clearDisconnectCountdown() {
+  if (_disconnectCountdownTimer) { clearInterval(_disconnectCountdownTimer); _disconnectCountdownTimer = null; }
+  const el = document.getElementById("autoroll-countdown");
+  if (el) el.style.color = ""; // ripristina colore
+}
+
+// ══════════════════════════════════════════════════════════
 // CHECK BOT TURN — con countdown visivo e protezione re-entry
 // ══════════════════════════════════════════════════════════
 function checkBotTurn() {
@@ -896,7 +1138,12 @@ function checkDisconnectedPlayer() {
       const sts=mr.moves.filter(m=>m.data&&m.data.type==="state");
       if(sts.length>capturedVer){G.ver=sts.length;applyState(sts[sts.length-1].data);syncChatFromMoves(mr.moves);render();return;}
       const current=G.players[G.turn]; if(!current||current.id!==capturedId) return;
-      if(!G._disconnected.has(capturedId)){G._disconnected.add(capturedId);toast("📴 "+current.name+" si è disconnesso — un bot subentra");addLog("📴 "+current.name+" disconnesso! Un bot gioca per lui finché non torna.");}
+      if(!G._disconnected.has(capturedId)){
+        G._disconnected.add(capturedId);
+        addLog("📴 "+current.name+" disconnesso! Un bot gioca per lui finché non torna.");
+        // BUG 4 FIX: mostra toast con countdown visivo della disconnessione
+        _showDisconnectCountdown(current.name, 15);
+      }
       checkBotTurn();
     }).catch(()=>{if(!G._disconnected.has(capturedId))return;});
   }
@@ -999,7 +1246,7 @@ async function forceResync() {
     const mr=await req("GET","/games/"+G.gameId+"/moves");
     const sts=mr.moves.filter(m=>m.data&&m.data.type==="state"); if(!sts.length) return;
     G.ver=sts.length; applyState(sts[sts.length-1].data); syncChatFromMoves(mr.moves);
-    _doRollRunning=false; _animating=false; _pendingBotTurnVer=-1; clearBotCountdown();
+    _doRollRunning=false; _animating=false; _pendingBotTurnVer=-1; clearBotCountdown(); clearOpponentCountdown(); _clearDisconnectCountdown();
     G._turnStarted=Date.now(); render(); checkBotTurn();
     if (!G.over) toast("🔄 Stato risincronizzato");
   } catch (e) { toast("❌ Errore di sincronizzazione",true); }
